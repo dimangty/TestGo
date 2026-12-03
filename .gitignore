@@ -1,0 +1,13 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+.envrc
+.idea/
+.vscode/
+.tools/
+bin/
+/myposts
+*.test
+coverage.out
+deployments/certs/
