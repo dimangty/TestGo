@@ -17,10 +17,10 @@ import (
 
 // Config contains validated settings. It includes credentials and must not be logged.
 type Config struct {
-	GRPCAddr, HTTPAddr, PostgresURL, RedisAddr, RedisPassword, JWTSecret string
-	RedisDB                                                              int
-	RedisTLS, GRPCReflection                                             bool
-	JWTTTL, RefreshTTL, RefreshGrace                                     time.Duration
+	HTTPAddr, PostgresURL, RedisAddr, RedisPassword, JWTSecret string
+	RedisDB                                                    int
+	RedisTLS                                                   bool
+	JWTTTL, RefreshTTL, RefreshGrace                           time.Duration
 }
 
 // Load reads the process environment. Errors describe the setting without quoting its value.
@@ -32,27 +32,6 @@ func Load() (Config, error) {
 	case "development", "dev", "local", "test":
 	default:
 		return Config{}, errors.New("APP_ENV must be development, local, test, or production")
-	}
-
-	// Do not let DNS or /etc/hosts decide where the plaintext listener binds.
-	grpcHost := unbracket(env("GRPC_HOST", "127.0.0.1"))
-	if grpcHost == "localhost" {
-		grpcHost = "127.0.0.1"
-	}
-	ip, err := netip.ParseAddr(grpcHost)
-	if err != nil || ip.Zone() != "" || !ip.Unmap().IsLoopback() {
-		return Config{}, errors.New("GRPC_HOST must be a loopback IP or localhost")
-	}
-	grpcPort, err := port("GRPC_PORT", env("GRPC_PORT", "50051"))
-	if err != nil {
-		return Config{}, err
-	}
-	reflection, err := boolean("GRPC_REFLECTION")
-	if err != nil {
-		return Config{}, err
-	}
-	if production && reflection {
-		return Config{}, errors.New("GRPC_REFLECTION must be false in production")
 	}
 
 	httpHost := unbracket(env("HTTP_HOST", "0.0.0.0"))
@@ -110,18 +89,16 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		GRPCAddr:       net.JoinHostPort(ip.Unmap().String(), grpcPort),
-		HTTPAddr:       net.JoinHostPort(httpHost, httpPort),
-		PostgresURL:    postgresURL,
-		RedisAddr:      net.JoinHostPort(redisHost, redisPort),
-		RedisPassword:  os.Getenv("REDIS_PASSWORD"),
-		RedisDB:        redisDB,
-		RedisTLS:       redisTLS,
-		GRPCReflection: reflection,
-		JWTSecret:      secret,
-		JWTTTL:         jwtTTL,
-		RefreshTTL:     refreshTTL,
-		RefreshGrace:   grace,
+		HTTPAddr:      net.JoinHostPort(httpHost, httpPort),
+		PostgresURL:   postgresURL,
+		RedisAddr:     net.JoinHostPort(redisHost, redisPort),
+		RedisPassword: os.Getenv("REDIS_PASSWORD"),
+		RedisDB:       redisDB,
+		RedisTLS:      redisTLS,
+		JWTSecret:     secret,
+		JWTTTL:        jwtTTL,
+		RefreshTTL:    refreshTTL,
+		RefreshGrace:  grace,
 	}, nil
 }
 

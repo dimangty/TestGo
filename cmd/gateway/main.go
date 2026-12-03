@@ -13,21 +13,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/health"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/reflection"
 
 	"myposts/internal/config"
-	"myposts/internal/delivery/grpc/handlers"
-	"myposts/internal/delivery/grpc/interceptors"
 	httpdelivery "myposts/internal/delivery/http"
 	"myposts/internal/repository/postgres"
 	stopredis "myposts/internal/repository/redis"
 	"myposts/internal/service"
-	"myposts/pkg/myposts/auth"
-	"myposts/pkg/myposts/posts"
 	"myposts/tokens"
 )
 
@@ -79,40 +70,17 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}
 	postService := service.NewPostService(postgres.NewPostRepository(pool), tx)
 
-	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(512<<10), grpc.MaxHeaderListSize(32<<10), grpc.ChainUnaryInterceptor(
-		interceptors.Logging(logger), interceptors.Auth(manager, stopList, logger),
-	))
-	auth.RegisterAuthServiceServer(grpcServer, handlers.NewAuthHandler(authService))
-	posts.RegisterPostsServiceServer(grpcServer, handlers.NewPostHandler(postService))
-	healthServer := health.NewServer()
-	healthpb.RegisterHealthServer(grpcServer, healthServer)
-	if cfg.GRPCReflection {
-		reflection.Register(grpcServer)
-	}
-
-	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
-	if err != nil {
-		return startupError("bind loopback gRPC listener")
-	}
-	defer grpcListener.Close()
 	httpListener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return startupError("bind HTTP listener")
 	}
 	defer httpListener.Close()
-	conn, err := grpc.NewClient("passthrough:///"+grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return startupError("initialize loopback gRPC connection")
-	}
-	defer conn.Close()
-	handler, err := httpdelivery.NewGateway(ctx, conn, pool.Ping, func(ctx context.Context) error {
+	redisPing := func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, stopredis.Timeout)
 		defer cancel()
 		return cache.Ping(ctx).Err()
-	})
-	if err != nil {
-		return startupError("initialize HTTP gateway")
 	}
+	handler := httpdelivery.NewHandler(authService, postService, manager, stopList, pool.Ping, redisPing, logger)
 	httpServer := &http.Server{
 		Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
 		WriteTimeout: 11 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
@@ -124,7 +92,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		cleanExpiredRefresh(cleanupCtx, authRepo, logger)
 	}()
 	defer func() { cancelCleanup(); <-cleanupDone }()
-	return serve(ctx, logger, grpcServer, healthServer, grpcListener, httpServer, httpListener)
+	return serve(ctx, logger, httpServer, httpListener)
 }
 
 func newRedisClient(cfg config.Config) *redis.Client {

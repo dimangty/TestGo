@@ -63,9 +63,6 @@ services:
       target: backend
     environment:
       APP_ENV: ${APP_ENV:-development}
-      GRPC_HOST: ${GRPC_HOST:-127.0.0.1}
-      GRPC_PORT: ${GRPC_PORT:-50051}
-      GRPC_REFLECTION: ${GRPC_REFLECTION:-false}
       HTTP_HOST: 0.0.0.0
       HTTP_PORT: "8080"
       POSTGRES_HOST: postgres

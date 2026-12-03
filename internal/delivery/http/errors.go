@@ -2,46 +2,70 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 
-	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
-
-	"myposts/internal/delivery/rpcstatus"
 	"myposts/internal/domain"
 )
 
-func safeRPCError(_ context.Context, _ *runtime.ServeMux, _ runtime.Marshaler, w http.ResponseWriter, _ *http.Request, err error) {
-	var override *runtime.HTTPStatusError
-	if errors.As(err, &override) {
-		err = override.Err
-	}
-	st := status.Convert(err)
-	safe := rpcstatus.New(st.Code())
-	if safe.Code() == codes.Unauthenticated {
+type errorDetail struct {
+	Type   string `json:"@type"`
+	Reason string `json:"reason"`
+	Domain string `json:"domain"`
+}
+
+type errorResponse struct {
+	Code    int           `json:"code"`
+	Message string        `json:"message"`
+	Details []errorDetail `json:"details,omitempty"`
+}
+
+// Keep published JSON codes for existing HTTP clients; they are independent
+// of the HTTP status and no underlying error text is exposed.
+func writeError(w http.ResponseWriter, err error) int {
+	var status, code int
+	var message, reason string
+	switch {
+	case errors.Is(err, context.Canceled):
+		status, code, message = 499, 1, "request canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		status, code, message = http.StatusGatewayTimeout, 4, "deadline exceeded"
+	case errors.Is(err, domain.ErrInvalidArgument):
+		status, code, message = http.StatusBadRequest, 3, "invalid argument"
+	case errors.Is(err, domain.ErrAccessExpired), errors.Is(err, errAccessRevoked),
+		errors.Is(err, domain.ErrUnauthenticated), errors.Is(err, domain.ErrUserNotFound), errors.Is(err, domain.ErrRefreshNotFound):
+		status, code, message = http.StatusUnauthorized, 16, "invalid credentials or token"
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		// Never reflect arbitrary diagnostic details. Rebuild the only details
-		// this API publishes, without metadata supplied by an error producer.
-		if details := st.Details(); len(details) == 1 {
-			if info, ok := details[0].(*errdetails.ErrorInfo); ok && info.Domain == domain.Issuer {
-				safe = rpcstatus.AccessError(info.Reason)
-			}
+		if errors.Is(err, domain.ErrAccessExpired) {
+			reason = "ACCESS_TOKEN_EXPIRED"
 		}
+		if errors.Is(err, errAccessRevoked) {
+			reason = "ACCESS_TOKEN_REVOKED"
+		}
+	case errors.Is(err, domain.ErrPostForbidden), errors.Is(err, domain.ErrDeviceForbidden):
+		status, code, message = http.StatusForbidden, 7, "permission denied"
+	case errors.Is(err, domain.ErrPostNotFound):
+		status, code, message = http.StatusNotFound, 5, "not found"
+	case errors.Is(err, domain.ErrLoginAlreadyExists):
+		status, code, message = http.StatusConflict, 6, "login already exists"
+	case errors.Is(err, domain.ErrResourceExhausted):
+		status, code, message = http.StatusTooManyRequests, 8, "resource exhausted"
+	case errors.Is(err, domain.ErrUnavailable):
+		status, code, message = http.StatusServiceUnavailable, 14, "service unavailable"
+	default:
+		status, code, message = http.StatusInternalServerError, 13, "internal error"
 	}
-	body, marshalErr := protojson.Marshal(safe.Proto())
-	if marshalErr != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+	res := errorResponse{Code: code, Message: message}
+	if reason != "" {
+		res.Details = []errorDetail{{Type: "type.googleapis.com/google.rpc.ErrorInfo", Reason: reason, Domain: domain.Issuer}}
 	}
-	code := runtime.HTTPStatusFromCode(safe.Code())
-	if override != nil {
-		code = override.HTTPStatus
-	}
+	writeJSON(w, status, res)
+	return status
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_, _ = w.Write(body)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
 }

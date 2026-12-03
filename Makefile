@@ -32,5 +32,3 @@ migrate-up:
 
 migrate-down:
 	$(COMPOSE) run --rm --build migrate down 1
-
-include scripts/proto.mk

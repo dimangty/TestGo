@@ -1,15 +1,12 @@
 # MyPosts Go backend
 
-MyPosts serves HTTP/JSON through a gRPC gateway. The gateway talks to the same
-loopback-only gRPC server used by native clients. PostgreSQL stores users, posts,
-and refresh tokens; Redis stores revoked access tokens.
+MyPosts serves HTTP/JSON directly with Go's `net/http`. The entry point is
+`cmd/gateway`. PostgreSQL stores users, posts, and refresh tokens; Redis tracks
+revoked access tokens.
 
 ## Run locally
 
-Use Go **1.26.0**, Docker with Compose v2 or newer, and Make. Generated Go
-contracts live in `pkg/myposts`. To regenerate after a proto change, install
-`protoc` **36.2** (including its standard `.proto` includes) and run `make gen-proto`.
-`scripts/proto.mk` pins the Go plugins. Set `PROTOC=/path/to/protoc` if needed.
+Use Go **1.26.0**, Docker with Compose v2 or newer, and Make.
 
 ```sh
 install -m 600 .env.example .env
@@ -17,12 +14,12 @@ openssl rand -hex 32                        # paste into JWT_SECRET in .env
 make docker-up                              # starts PostgreSQL and Redis; waits for health
 make migrate-up                             # applies versioned migrations explicitly
 set -a; . ./.env; set +a                      # export settings for the host process
-GOTOOLCHAIN=go1.26.0 go run ./cmd/myposts
+GOTOOLCHAIN=go1.26.0 go run ./cmd/gateway
 ```
 
 Check `curl -fsS http://127.0.0.1:8080/healthz` for process liveness and
-`curl -fsS http://127.0.0.1:8080/readyz` for PostgreSQL, Redis, and loopback gRPC
-readiness. The simulator can use `http://localhost:8080`; a physical device on
+`curl -fsS http://127.0.0.1:8080/readyz` for PostgreSQL and Redis readiness.
+The simulator can use `http://localhost:8080`; a physical device on
 the same network needs the host's reachable IP and a development-only
 cleartext allowance. For host-only development set `HTTP_HOST=127.0.0.1`.
 
@@ -55,7 +52,6 @@ unset variables; an explicitly empty JWT secret or invalid setting fails startup
 | Settings | Default / requirement |
 | --- | --- |
 | `APP_ENV` | `development` (`dev`), `local`, `test`, or `production` (`prod`). |
-| `GRPC_HOST`, `GRPC_PORT`, `GRPC_REFLECTION` | `127.0.0.1`, `50051`, `false`. Only loopback IPs are allowed; `localhost` maps to `127.0.0.1`. Reflection cannot be enabled in production. |
 | `HTTP_HOST`, `HTTP_PORT` | `0.0.0.0`, `8080`. Choose a private bind address for production behind ingress. |
 | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_SSLMODE` | `127.0.0.1`, `5432`, `myposts`, `myposts`, no password default, `disable`. The app assembles the connection URL and sets the session time zone to UTC. Production requires `verify-full`. |
 | `REDIS_ADDR`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_TLS` | `127.0.0.1:6379`, empty, `0`, `false`. Production requires TLS. |
@@ -73,8 +69,7 @@ verification enabled.
 ### Limits
 
 - HTTP request bodies: **1 MiB** including JSON escaping, returning `413` on
-  overflow. gRPC receive limit: **512 KiB**. RPC budget: **5s**; Redis call
-  budget: **500ms**.
+  overflow. Handler budget: **5s**; Redis call budget: **500ms**.
 - **4** concurrent bcrypt operations per process, cost **12** by default.
   Login: **3–32** ASCII characters (`[A-Za-z0-9_-]` before lowercase).
   Password: at least **8** Unicode characters and at most **72** UTF-8 bytes.
@@ -91,7 +86,7 @@ HAProxy 3.2+ example. Set its PEM path and backend address, keep the backend
 reachable only from the proxy, and check the rendered config with
 `haproxy -c -f deployments/haproxy.cfg`. The reference terminates HTTPS and
 proxies to backend HTTP on `127.0.0.1:8080` in the same network namespace.
-The gateway creates `X-Request-ID`, forwards it to gRPC and returns it to the client.
+The gateway creates an `X-Request-ID` for service logs and returns it to the client.
 HAProxy removes the inbound ID and untrusted forwarding headers and logs the
 captured response ID without logging the raw request URI. The routing probe uses `/healthz`
 so public authentication still reaches PostgreSQL during a Redis outage.
@@ -109,18 +104,32 @@ Deploy this reference where the socket peer is the client. Do not put it behind
 an IP-rewriting proxy and expect per-client quotas, or use client-supplied
 `Forwarded`/`X-Forwarded-For` to restore them. Multiple active ingress instances
 need a single quota authority or deterministic routing to one counter owner
-per IP. Redis is not used for this policy. The public ingress serves HTTP/JSON
-only. If native gRPC is exposed later, use a TLS proxy with access to the same
-loopback namespace and enforce the same shared quota for its three auth RPCs.
+per IP. Redis is not used for this policy.
 
 ## API behavior
+
+| Method | Path | Request | Success body |
+| --- | --- | --- | --- |
+| POST | `/v1/auth/register` | `login`, `password`, `user_identify_string` | `access_token`, `refresh_token` |
+| POST | `/v1/auth/login` | `login`, `password`, `user_identify_string` | `access_token`, `refresh_token` |
+| POST | `/v1/auth/refresh` | `refresh_token`, `user_identify_string` | `access_token`, `refresh_token` |
+| POST | `/v1/auth/logout` | `user_identify_string` | `{}` |
+| GET | `/v1/posts` | Optional query: `page_size`, `next_cursor` | `items`, `next_cursor` |
+| POST | `/v1/posts` | `title`, `body` | `{}` |
+| GET | `/v1/posts/{post_id}` | — | `post` |
+| PATCH | `/v1/posts/{post_id}` | Optional `title` and `body` | `{}` |
+| DELETE | `/v1/posts/{post_id}` | — | `{}` |
+
+Logout and all post routes require a Bearer token. Successful API requests return
+`200`. Post summaries include `id`, `author_id`, `author_login`, `title`,
+`created_at`, `updated_at` and `is_mine`; a detailed `post` also includes `body`.
+Dates use RFC 3339 in UTC.
 
 - Send a canonical lowercase UUID v4 as `user_identify_string` in all four
   auth operations. Generate it once per installation and keep it across logins.
   It identifies an installation; it is not a credential or proof of possession.
 - Register and Login return an access JWT and an opaque refresh token. Use
-  `Authorization: Bearer <access_token>` for HTTP (or `authorization` metadata
-  for gRPC). Refresh rotates the token in PostgreSQL. For less than five minutes
+  `Authorization: Bearer <access_token>`. Refresh rotates the token in PostgreSQL. For less than five minutes
   after rotation, a still-unexpired prior refresh from the same installation
   and login can recover the current pair without extending the refresh TTL.
 - Logout removes the current login's refresh history, then revokes the
@@ -136,10 +145,11 @@ loopback namespace and enforce the same shared quota for its three auth RPCs.
 - PATCH takes `{"title":"New title"}` or `{"body":"New body"}`. Omitted and null
   fields are unchanged; at least one field must be set. Changing or deleting
   another user's post returns `403`; deleting an absent post returns `404`.
-- Only a typed `401` with `google.rpc.ErrorInfo` reason `ACCESS_TOKEN_EXPIRED`
-  and domain `myposts` should trigger an automatic refresh. For wire contracts,
-  see [`auth.proto`](api/proto/auth/auth.proto) and
-  [`posts.proto`](api/proto/posts/posts.proto).
+- The JSON error envelope retains the numeric `code`, safe `message`, and
+  optional `details` used by existing HTTP clients. Only a `401` with detail
+  type `type.googleapis.com/google.rpc.ErrorInfo`, reason `ACCESS_TOKEN_EXPIRED`,
+  and domain `myposts` should trigger automatic refresh. The detail type is a
+  compatibility string in JSON.
 
 ## Test
 
@@ -177,7 +187,4 @@ curl -fsS 'http://127.0.0.1:8080/v1/posts?page_size=20' \
   -H "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
-Set `ACCESS_TOKEN` privately from the registration response. For native checks,
-start the backend on the host with `GRPC_REFLECTION=true` in local mode and run
-`grpcurl -plaintext -H "authorization: Bearer $ACCESS_TOKEN" -d '{"page_size":20}'
-127.0.0.1:50051 posts.PostsService/ListPosts`.
+Set `ACCESS_TOKEN` privately from the registration response.

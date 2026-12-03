@@ -12,7 +12,7 @@ const testSecret = "36faa492da714b4f73f8b8ce01a0cc5ca5ecc84cb3698df4ffbc5ef93100
 
 func cleanEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range strings.Fields(`APP_ENV GRPC_HOST GRPC_PORT GRPC_REFLECTION HTTP_HOST HTTP_PORT
+	for _, key := range strings.Fields(`APP_ENV HTTP_HOST HTTP_PORT
 		POSTGRES_HOST POSTGRES_PORT POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD POSTGRES_SSLMODE
 		REDIS_ADDR REDIS_PASSWORD REDIS_DB REDIS_TLS JWT_SECRET JWT_TTL REFRESH_TOKEN_TTL REFRESH_GRACE_PERIOD`) {
 		if _, ok := os.LookupEnv(key); ok {
@@ -31,8 +31,8 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GRPCAddr != "127.0.0.1:50051" || cfg.HTTPAddr != "0.0.0.0:8080" || cfg.GRPCReflection {
-		t.Fatal("unexpected listener defaults")
+	if cfg.HTTPAddr != "0.0.0.0:8080" {
+		t.Fatal("unexpected HTTP listener defaults")
 	}
 	if cfg.PostgresURL != "postgres://myposts@127.0.0.1:5432/myposts?sslmode=disable&timezone=UTC" {
 		t.Fatal("unexpected PostgreSQL default")
@@ -48,7 +48,7 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadProduction(t *testing.T) {
 	cleanEnv(t)
 	for key, value := range map[string]string{
-		"APP_ENV": "production", "GRPC_HOST": "::1", "GRPC_PORT": "50052", "HTTP_HOST": "127.0.0.1", "HTTP_PORT": "8081",
+		"APP_ENV": "production", "HTTP_HOST": "[::1]", "HTTP_PORT": "8081",
 		"POSTGRES_HOST": "db.example.test", "POSTGRES_PORT": "5433", "POSTGRES_SSLMODE": "verify-full",
 		"POSTGRES_DB": "my/posts?#", "POSTGRES_USER": "my@user", "POSTGRES_PASSWORD": "s:/?#@ %",
 		"REDIS_ADDR": "cache.example.test:6380", "REDIS_TLS": "true", "REDIS_DB": "7", "REDIS_PASSWORD": " redis secret ",
@@ -60,8 +60,8 @@ func TestLoadProduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GRPCAddr != "[::1]:50052" || cfg.HTTPAddr != "127.0.0.1:8081" || cfg.GRPCReflection {
-		t.Fatal("unexpected production listener configuration")
+	if cfg.HTTPAddr != "[::1]:8081" {
+		t.Fatal("unexpected production HTTP listener configuration")
 	}
 	u, err := url.Parse(cfg.PostgresURL)
 	if err != nil {
@@ -87,10 +87,7 @@ func TestLoadRejectsUnsafeSettingsWithoutLeakingValues(t *testing.T) {
 		production       bool
 	}{
 		{"unknown environment", "APP_ENV", sensitive, false},
-		{"gRPC wildcard", "GRPC_HOST", "0.0.0.0", false},
-		{"gRPC IPv6 wildcard", "GRPC_HOST", "::", false},
-		{"gRPC non-loopback hostname", "GRPC_HOST", sensitive, false},
-		{"gRPC zero port", "GRPC_PORT", "0", false},
+		{"HTTP invalid host", "HTTP_HOST", "host/" + sensitive, false},
 		{"HTTP invalid port", "HTTP_PORT", sensitive, false},
 		{"Postgres URI injection", "POSTGRES_HOST", "db/" + sensitive, false},
 		{"Postgres invalid sslmode", "POSTGRES_SSLMODE", sensitive, false},
@@ -108,7 +105,6 @@ func TestLoadRejectsUnsafeSettingsWithoutLeakingValues(t *testing.T) {
 		{"refresh wrong grace", "REFRESH_GRACE_PERIOD", "6m", false},
 		{"production no Postgres verification", "POSTGRES_SSLMODE", "require", true},
 		{"production plaintext Redis", "REDIS_TLS", "false", true},
-		{"production reflection", "GRPC_REFLECTION", "true", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cleanEnv(t)
@@ -128,19 +124,5 @@ func TestLoadRejectsUnsafeSettingsWithoutLeakingValues(t *testing.T) {
 				t.Fatal("validation leaked configuration")
 			}
 		})
-	}
-}
-
-func TestLoadAllowsLocalReflectionAndCanonicalizesLocalhost(t *testing.T) {
-	cleanEnv(t)
-	t.Setenv("APP_ENV", "local")
-	t.Setenv("GRPC_HOST", "localhost")
-	t.Setenv("GRPC_REFLECTION", "true")
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.GRPCAddr != "127.0.0.1:50051" || !cfg.GRPCReflection {
-		t.Fatal("expected an explicit loopback address with local reflection")
 	}
 }

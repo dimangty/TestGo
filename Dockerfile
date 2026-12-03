@@ -15,7 +15,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN go build -mod=readonly -trimpath -o /out/myposts ./cmd/myposts
+RUN go build -mod=readonly -trimpath -o /out/myposts ./cmd/gateway
 
 FROM scratch AS backend
 COPY --from=toolchain /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
