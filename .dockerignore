@@ -1,0 +1,14 @@
+.git
+**/.DS_Store
+**/.env
+**/.env.*
+**/.envrc
+.idea
+.vscode
+.tools
+bin
+myposts
+*.test
+coverage.out
+deployments
+docs
