@@ -1,182 +1,205 @@
-# MyPosts Go backend
+# Бэкенд MyPosts на Go
 
-MyPosts serves HTTP/JSON directly with Go's `net/http`. The entry point is
-`cmd/gateway`. PostgreSQL stores users, posts, and refresh tokens; Redis tracks
-revoked access tokens.
+MyPosts обслуживает HTTP/JSON-запросы через стандартный пакет Go `net/http`.
+Точка входа — `cmd/gateway`. PostgreSQL хранит пользователей, посты и токены
+обновления, а Redis — список отозванных токенов доступа.
 
-## Run locally
+## Локальный запуск
 
-Use Go **1.26.0**, Docker with Compose v2 or newer, and Make.
+Понадобятся Go **1.26.0**, Docker с Compose v2 или новее и Make.
 
 ```sh
 install -m 600 .env.example .env
-openssl rand -hex 32                        # paste into JWT_SECRET in .env
-make docker-up                              # starts PostgreSQL and Redis; waits for health
-make migrate-up                             # applies versioned migrations explicitly
-set -a; . ./.env; set +a                      # export settings for the host process
+openssl rand -hex 32                        # Вставьте результат в JWT_SECRET в .env
+make docker-up                              # Запускает PostgreSQL и Redis и ждёт их готовности
+make migrate-up                             # Применяет миграции базы данных
+set -a; . ./.env; set +a                      # Экспортирует настройки для запуска на хосте
 GOTOOLCHAIN=go1.26.0 go run ./cmd/gateway
 ```
 
-Check `curl -fsS http://127.0.0.1:8080/healthz` for process liveness and
-`curl -fsS http://127.0.0.1:8080/readyz` for PostgreSQL and Redis readiness.
-The simulator can use `http://localhost:8080`; a physical device on
-the same network needs the host's reachable IP and a development-only
-cleartext allowance. For host-only development set `HTTP_HOST=127.0.0.1`.
+Команда `curl -fsS http://127.0.0.1:8080/healthz` проверяет, что процесс работает,
+а `curl -fsS http://127.0.0.1:8080/readyz` — что PostgreSQL и Redis готовы принимать
+запросы. В симуляторе можно использовать `http://localhost:8080`. Для физического
+устройства в той же сети укажите доступный IP-адрес хоста и разрешите HTTP без TLS
+только в отладочной сборке. Чтобы бэкенд был доступен только на хосте, задайте
+`HTTP_HOST=127.0.0.1`.
 
-To run the app in Docker instead of on the host, use `make docker-app` **after**
-`make migrate-up`. Compose publishes only HTTP from the backend, on host
-loopback. Its PostgreSQL and Redis ports also bind to host loopback. `HTTP_PORT`
-and `POSTGRES_PORT` control host ports; set `REDIS_PUBLISH_PORT` and update
-`REDIS_ADDR` together for host runs. The backend container uses service names
-and the standard container ports regardless of these host settings.
+Для запуска бэкенда в Docker выполните `make docker-app` **после**
+`make migrate-up`. Compose публикует только HTTP-порт бэкенда на локальном
+интерфейсе хоста. Порты PostgreSQL и Redis также доступны только через этот
+интерфейс. Переменные `HTTP_PORT` и `POSTGRES_PORT` задают порты хоста. Если
+бэкенд запущен на хосте и вы меняете `REDIS_PUBLISH_PORT`, обновите также
+`REDIS_ADDR`. В контейнере бэкенд обращается к PostgreSQL и Redis по именам
+сервисов и их стандартным портам, независимо от настроек хоста.
 
-`make docker-down` stops the containers and keeps the named volumes. PostgreSQL
-initialization variables only take effect on a new volume. Redis has AOF enabled
-with `appendfsync always`, `noeviction`, and a persistent `/data` volume. Monitor
-Redis memory and disk use: do not trade away revocation durability for eviction.
+`make docker-down` останавливает контейнеры и сохраняет именованные тома.
+Переменные инициализации PostgreSQL действуют только при создании нового тома.
+В Redis включён журнал AOF с `appendfsync always` и политикой `noeviction`;
+данные сохраняются в постоянном томе `/data`. Следите за памятью и местом
+на диске: вытеснение записей может вернуть доступ по уже отозванным токенам.
 
-### Migrations
+### Миграции
 
-`make migrate-up` and `make migrate-down` run golang-migrate **v4.19.1** against
-`scripts/migrations/`. Down rolls back **one migration** and can delete data.
-Never edit an applied migration; add a new numbered up/down pair. The backend
-does not auto-migrate. Production deploys should run the same versioned
-migrations in a separate job using verified PostgreSQL TLS and migration-only
-credentials. The included Compose file is for local development.
+Команды `make migrate-up` и `make migrate-down` запускают golang-migrate
+**v4.19.1** для файлов из `scripts/migrations/`. Откат отменяет **одну миграцию**
+и может удалить данные. Если миграция уже применена, создайте новую пару
+файлов `up` и `down` со следующим номером, а применённую миграцию оставьте
+без правок. Бэкенд не запускает миграции автоматически. В рабочей среде
+применяйте те же файлы отдельной задачей: подключайтесь к PostgreSQL по TLS
+с проверкой сертификата и используйте отдельную учётную запись для миграций.
+Файл Compose из проекта предназначен для локальной разработки.
 
-### Configuration
+### Конфигурация
 
-The backend reads environment variables, not `.env` directly. Defaults apply to
-unset variables; an explicitly empty JWT secret or invalid setting fails startup.
+Бэкенд читает настройки из переменных окружения. При локальном запуске нужно
+загрузить `.env` в окружение, как показано выше. Для незаданных переменных
+используются значения по умолчанию. Если секрет JWT пуст или настройка
+недопустима, бэкенд не запустится.
 
-| Settings | Default / requirement |
+| Настройки | Значения по умолчанию и требования |
 | --- | --- |
-| `APP_ENV` | `development` (`dev`), `local`, `test`, or `production` (`prod`). |
-| `HTTP_HOST`, `HTTP_PORT` | `0.0.0.0`, `8080`. Choose a private bind address for production behind ingress. |
-| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_SSLMODE` | `127.0.0.1`, `5432`, `myposts`, `myposts`, no password default, `disable`. The app assembles the connection URL and sets the session time zone to UTC. Production requires `verify-full`. |
-| `REDIS_ADDR`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_TLS` | `127.0.0.1:6379`, empty, `0`, `false`. Production requires TLS. |
-| `JWT_SECRET` | Required random signing secret of at least 32 bytes; the example placeholder is rejected. Do not log or commit it. |
-| `JWT_TTL`, `REFRESH_TOKEN_TTL`, `REFRESH_GRACE_PERIOD` | `15m` (minimum `1s`), `720h`, `5m`; this version requires exactly five minutes of refresh grace. |
+| `APP_ENV` | `development` (`dev`), `local`, `test` или `production` (`prod`). |
+| `HTTP_HOST`, `HTTP_PORT` | `0.0.0.0`, `8080`. В рабочей среде за обратным прокси укажите закрытый адрес для прослушивания. |
+| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_SSLMODE` | `127.0.0.1`, `5432`, `myposts`, `myposts`, пароль не задан, `disable`. Бэкенд формирует URL подключения и устанавливает часовой пояс сеанса в UTC. В рабочей среде требуется `verify-full`. |
+| `REDIS_ADDR`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_TLS` | `127.0.0.1:6379`, пустой пароль, `0`, `false`. В рабочей среде обязателен TLS. |
+| `JWT_SECRET` | Обязательный случайный ключ подписи длиной не менее 32 байт. Значение-заглушка из примера не принимается. Не записывайте ключ в логи или Git. |
+| `JWT_TTL`, `REFRESH_TOKEN_TTL`, `REFRESH_GRACE_PERIOD` | `15m` (минимум `1s`), `720h`, `5m`. В этой версии льготный период повторного обновления токена должен составлять ровно пять минут. |
 
-The access JWT uses **HS256** with issuer **`myposts`**. Keep signing secrets,
-database credentials and TLS private keys out of images, source control and log
-output. In production, specify `APP_ENV=production` and use database/cache DNS
-names that match their TLS certificates. Provide a PostgreSQL trust root (e.g.
-via `PGSSLROOTCERT`) and install the Redis CA in the system trust store (or set
-`SSL_CERT_FILE` for a mounted trust bundle). Keep Redis TLS certificate
-verification enabled.
+Токены доступа JWT подписываются алгоритмом **HS256**; значение поля издателя —
+**`myposts`**. Не помещайте ключи подписи, учётные данные баз и закрытые ключи TLS
+в образы, репозиторий и логи. В рабочей среде задайте `APP_ENV=production` и
+используйте для PostgreSQL и Redis DNS-имена, совпадающие с именами в их
+TLS-сертификатах. Укажите доверенный корневой сертификат PostgreSQL, например
+через `PGSSLROOTCERT`. Добавьте сертификат центра сертификации Redis в системное
+хранилище доверенных сертификатов или укажите в `SSL_CERT_FILE` путь к
+смонтированному набору сертификатов. Не отключайте проверку TLS-сертификата Redis.
 
-### Limits
+### Ограничения
 
-- HTTP request bodies: **1 MiB** including JSON escaping, returning `413` on
-  overflow. Handler budget: **5s**; Redis call budget: **500ms**.
-- **4** concurrent bcrypt operations per process, cost **12** by default.
-  Login: **3–32** ASCII characters (`[A-Za-z0-9_-]` before lowercase).
-  Password: at least **8** Unicode characters and at most **72** UTF-8 bytes.
-- Post title: **1–200** Unicode characters; body: **1–50,000** Unicode
-  characters. Feed page size defaults to **20**, range **1–100**.
-- Ingress shares **20 requests per IP per fixed minute** across Register, Login,
-  and Refresh. iOS budgets are **10s** per HTTP attempt and **20s** for a
-  protected operation including refresh and retry.
+- Тело HTTP-запроса — не более **1 МиБ** с учётом экранирования JSON. При
+  превышении сервер возвращает `413`. Лимит времени обработчика — **5 с**,
+  обращения к Redis — **500 мс**.
+- До **4** одновременных операций bcrypt на процесс, параметр сложности по
+  умолчанию — **12**. Логин: **3–32** символа ASCII (`[A-Za-z0-9_-]` до приведения
+  к нижнему регистру). Пароль: не менее **8** символов Unicode и не более **72**
+  байт в UTF-8.
+- Заголовок поста: **1–200** символов Unicode, текст — **1–50 000**. Размер
+  страницы ленты — от **1 до 100** постов, по умолчанию **20**.
+- На входном прокси регистрация, вход и обновление токена делят общий лимит:
+  **20 запросов с одного IP за фиксированную минуту**. На iOS одна попытка
+  HTTP-запроса ограничена **10 с**, а вся операция с авторизацией, включая
+  обновление токена и повтор запроса, — **20 с**.
 
-## Production ingress reference
+## Пример настройки обратного прокси для рабочей среды
 
-[`deployments/haproxy.cfg`](deployments/haproxy.cfg) is a single-instance
-HAProxy 3.2+ example. Set its PEM path and backend address, keep the backend
-reachable only from the proxy, and check the rendered config with
-`haproxy -c -f deployments/haproxy.cfg`. The reference terminates HTTPS and
-proxies to backend HTTP on `127.0.0.1:8080` in the same network namespace.
-The gateway creates an `X-Request-ID` for service logs and returns it to the client.
-HAProxy removes the inbound ID and untrusted forwarding headers and logs the
-captured response ID without logging the raw request URI. The routing probe uses `/healthz`
-so public authentication still reaches PostgreSQL during a Redis outage.
-Monitor `/readyz` separately for full dependency readiness.
+[`deployments/haproxy.cfg`](deployments/haproxy.cfg) — пример конфигурации для
+одного экземпляра HAProxy 3.2 или новее. Укажите путь к PEM-файлу и адрес
+бэкенда, ограничьте доступ к бэкенду только прокси и проверьте итоговую
+конфигурацию командой `haproxy -c -f deployments/haproxy.cfg`. HAProxy принимает
+HTTPS и перенаправляет запросы по HTTP на `127.0.0.1:8080` в том же сетевом
+пространстве имён.
 
-The stick table keys each counter by the actual TCP peer IP and UTC Unix minute.
-All requests to `/v1/auth/register`, `/v1/auth/login`, and `/v1/auth/refresh`
-share one counter: the first 20 pass, and further requests get `429`. Paths must
-use the API's canonical ASCII spelling; queries are permitted and do not change
-the counter. Full tables fail closed for new buckets (`503`). Because the table
-is in memory, restarts reset counters. Clients behind the same NAT share a
-quota; a fixed window also allows a burst across a minute boundary.
+Бэкенд создаёт `X-Request-ID` для логов сервиса и возвращает его клиенту.
+HAProxy удаляет входящий идентификатор и недоверенные заголовки перенаправления
+и записывает в лог идентификатор из ответа без исходного URI запроса. Для
+маршрутизации HAProxy проверяет `/healthz`, поэтому запросы к публичным методам
+авторизации могут обращаться к PostgreSQL даже при сбое Redis. Готовность всех
+зависимостей проверяйте отдельно через `/readyz`.
 
-Deploy this reference where the socket peer is the client. Do not put it behind
-an IP-rewriting proxy and expect per-client quotas, or use client-supplied
-`Forwarded`/`X-Forwarded-For` to restore them. Multiple active ingress instances
-need a single quota authority or deterministic routing to one counter owner
-per IP. Redis is not used for this policy.
+В таблице HAProxy (`stick-table`) ключ счётчика состоит из фактического IP-адреса
+TCP-соединения и номера текущей минуты Unix (UTC). Запросы к `/v1/auth/register`,
+`/v1/auth/login` и `/v1/auth/refresh` делят один счётчик: первые 20 проходят,
+остальные получают `429`. Используйте канонические ASCII-пути API. Строка
+запроса разрешена и не влияет на выбор счётчика. Если таблица переполнена,
+запросы, для которых нужен новый счётчик, получают `503`. Таблица хранится в
+памяти, поэтому при перезапуске счётчики сбрасываются. Клиенты за одним NAT делят
+общий лимит, а на границе двух минут возможен кратковременный всплеск запросов.
 
-## API behavior
+Разворачивайте эту конфигурацию там, где клиент подключается к HAProxy напрямую.
+Прокси, меняющий IP-адрес, нарушает учёт лимитов по клиентам; не используйте
+клиентские заголовки `Forwarded`/`X-Forwarded-For`, чтобы его восстановить. Если
+активны несколько экземпляров прокси, нужен единый источник данных о лимитах
+или маршрутизация, при которой запросы с одного IP всегда обрабатывает один
+владелец счётчика. Redis для этого лимита не используется.
 
-| Method | Path | Request | Success body |
+## Поведение API
+
+| Метод | Путь | Запрос | Тело ответа при успехе |
 | --- | --- | --- | --- |
 | POST | `/v1/auth/register` | `login`, `password`, `user_identify_string` | `access_token`, `refresh_token` |
 | POST | `/v1/auth/login` | `login`, `password`, `user_identify_string` | `access_token`, `refresh_token` |
 | POST | `/v1/auth/refresh` | `refresh_token`, `user_identify_string` | `access_token`, `refresh_token` |
 | POST | `/v1/auth/logout` | `user_identify_string` | `{}` |
-| GET | `/v1/posts` | Optional query: `page_size`, `next_cursor` | `items`, `next_cursor` |
+| GET | `/v1/posts` | Необязательные параметры запроса: `page_size`, `next_cursor` | `items`, `next_cursor` |
 | POST | `/v1/posts` | `title`, `body` | `{}` |
 | GET | `/v1/posts/{post_id}` | — | `post` |
-| PATCH | `/v1/posts/{post_id}` | Optional `title` and `body` | `{}` |
+| PATCH | `/v1/posts/{post_id}` | Необязательные поля `title` и `body` | `{}` |
 | DELETE | `/v1/posts/{post_id}` | — | `{}` |
 
-Logout and all post routes require a Bearer token. Successful API requests return
-`200`. Post summaries include `id`, `author_id`, `author_login`, `title`,
-`created_at`, `updated_at` and `is_mine`; a detailed `post` also includes `body`.
-Dates use RFC 3339 in UTC.
+Для выхода и всех операций с постами нужен Bearer-токен. Успешные запросы API
+возвращают `200`. Краткие данные поста содержат `id`, `author_id`, `author_login`,
+`title`, `created_at`, `updated_at` и `is_mine`. В подробном ответе `post` есть
+также поле `body`. Дата и время передаются в формате RFC 3339 в UTC.
 
-- Send a canonical lowercase UUID v4 as `user_identify_string` in all four
-  auth operations. Generate it once per installation and keep it across logins.
-  It identifies an installation; it is not a credential or proof of possession.
-- Register and Login return an access JWT and an opaque refresh token. Use
-  `Authorization: Bearer <access_token>`. Refresh rotates the token in PostgreSQL. For less than five minutes
-  after rotation, a still-unexpired prior refresh from the same installation
-  and login can recover the current pair without extending the refresh TTL.
-- Logout removes the current login's refresh history, then revokes the
-  presented access JWT in Redis until its expiration. Earlier access JWTs other
-  than the one presented may still work until they expire. Other installations
-  are unaffected; a stale Logout also leaves a newer login on the same
-  installation intact. If Redis fails after the database commit, Logout returns
-  `503`; a retry with the same JWT can confirm the revocation.
-- Send no cursor for the first feed page and pass the response's `next_cursor`
-  to get the next page. Ordering is newest first by `(created_at, id)`. New
-  entries above the current position appear on a first-page reload; deleting
-  the cursor post doesn't break pagination. The feed does not return `body`.
-- PATCH takes `{"title":"New title"}` or `{"body":"New body"}`. Omitted and null
-  fields are unchanged; at least one field must be set. Changing or deleting
-  another user's post returns `403`; deleting an absent post returns `404`.
-- The JSON error envelope retains the numeric `code`, safe `message`, and
-  optional `details` used by existing HTTP clients. Only a `401` with detail
-  type `type.googleapis.com/google.rpc.ErrorInfo`, reason `ACCESS_TOKEN_EXPIRED`,
-  and domain `myposts` should trigger automatic refresh. The detail type is a
-  compatibility string in JSON.
+- Во всех четырёх методах авторизации передавайте `user_identify_string` —
+  канонический UUID v4 в нижнем регистре. Сгенерируйте его один раз на установку
+  приложения и сохраняйте между входами. Это идентификатор установки, а не
+  учётные данные или доказательство владения устройством.
+- Регистрация и вход возвращают JWT-токен доступа и непрозрачный токен
+  обновления. Передавайте токен доступа в `Authorization: Bearer <access_token>`.
+  При обновлении бэкенд заменяет токен обновления в PostgreSQL. В течение
+  первых пяти минут после замены предыдущий токен той же установки и сессии
+  позволяет получить актуальную пару, если его срок действия ещё не истёк.
+  Срок действия нового токена при таком повторе не продлевается.
+- При выходе бэкенд удаляет историю токенов обновления текущей сессии и
+  добавляет предъявленный JWT в список отозванных токенов Redis до истечения
+  его срока действия. Другие ранее выданные JWT могут работать до истечения
+  срока. Выход не затрагивает другие установки, а запоздавший запрос выхода
+  не завершает более новую сессию той же установки. Если Redis недоступен
+  после фиксации транзакции в PostgreSQL, сервер возвращает `503`. Повтор
+  с тем же JWT позволяет подтвердить отзыв токена.
+- Для первой страницы ленты не передавайте курсор. Для следующей используйте
+  `next_cursor` из ответа. Лента отсортирована от новых постов к старым по
+  `(created_at, id)`. Посты, появившиеся выше текущей позиции, станут видны после
+  повторной загрузки первой страницы. Удаление поста, по которому был сформирован
+  курсор, не нарушает пагинацию. Поле `body` в ленту не входит.
+- PATCH принимает `{"title":"New title"}` или `{"body":"New body"}`.
+  Пропущенные поля и поля со значением `null` не меняются; нужно задать хотя бы
+  одно поле. Изменение или удаление чужого поста возвращает `403`, удаление
+  отсутствующего поста — `404`.
+- В JSON-ответе об ошибке сохранены числовой `code`, безопасное сообщение
+  `message` и необязательные `details`, которые используют существующие
+  HTTP-клиенты. Автоматически обновляйте токен только при `401` с деталью типа
+  `type.googleapis.com/google.rpc.ErrorInfo`, причиной `ACCESS_TOKEN_EXPIRED`
+  и доменом `myposts`. Тип детали — строка в JSON для совместимости.
 
-## Test
+## Тестирование
 
 ```sh
 make test
-# After configuring dedicated services:
+# После настройки отдельных тестовых сервисов:
 export TEST_POSTGRES_URL='postgres://myposts:local-myposts-password@127.0.0.1:15432/myposts_test?sslmode=disable&timezone=UTC'
 export TEST_REDIS_ADDR=127.0.0.1:16379
 make test-integration
 ```
 
-`make test-integration` requires both variables and runs
-`go test -race -tags=integration ./...`. Use a disposable PostgreSQL database
-and a reachable Redis test instance; never point the suite at production.
-If using this Compose file, a separate project keeps test data and ports apart:
+`make test-integration` требует обе переменные и вызывает
+`go test -race -tags=integration ./...`. Используйте временную базу PostgreSQL и
+доступный тестовый экземпляр Redis. Не запускайте интеграционные тесты на
+рабочих сервисах. Чтобы изолировать данные и порты при запуске через Compose,
+создайте отдельный проект:
 
 ```sh
 POSTGRES_DB=myposts_test POSTGRES_PORT=15432 REDIS_PUBLISH_PORT=16379 REDIS_PASSWORD='' \
   docker compose --env-file .env -p myposts-test -f deployments/docker-compose.yml up -d --wait postgres redis
 ```
 
-Match the test URL's user and password to the local `.env` (percent-encode
-reserved URI characters in a password). Remove the disposable project and its
-volumes afterward with `docker compose --env-file .env -p myposts-test -f
-deployments/docker-compose.yml down -v`.
+Имя пользователя и пароль в тестовом URL должны совпадать с локальным `.env`.
+Зарезервированные символы URI в пароле закодируйте через `%`. После тестов
+удалите временный проект и его тома командой
+`docker compose --env-file .env -p myposts-test -f deployments/docker-compose.yml down -v`.
 
-## Smoke test
+## Быстрая проверка запуска
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/auth/register \
@@ -187,4 +210,4 @@ curl -fsS 'http://127.0.0.1:8080/v1/posts?page_size=20' \
   -H "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
-Set `ACCESS_TOKEN` privately from the registration response.
+Задайте `ACCESS_TOKEN` из ответа регистрации, не публикуя значение токена.
