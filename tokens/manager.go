@@ -87,3 +87,4 @@ func (m *TokenManager) GenerateRefreshToken() (string, error) {
 	}
 	return base64.RawURLEncoding.EncodeToString(buf[:]), nil
 }
+
