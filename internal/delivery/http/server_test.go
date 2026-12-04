@@ -1,6 +1,7 @@
 package http_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,11 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -62,11 +65,14 @@ func (v *tokenVerifier) VerifyAccess(token string) (domain.Principal, error) {
 	}
 }
 
-type stopList struct{ calls atomic.Int32 }
+type stopList struct {
+	calls atomic.Int32
+	err   error
+}
 
 func (s *stopList) Contains(_ context.Context, id uuid.UUID) (bool, error) {
 	s.calls.Add(1)
-	return id == revokedID, nil
+	return id == revokedID, s.err
 }
 
 func (*stopList) Revoke(context.Context, uuid.UUID, time.Time) error { panic("unexpected Revoke") }
@@ -168,8 +174,11 @@ type fixture struct {
 }
 
 func newFixture(pg, redis func(context.Context) error) fixture {
+	return newLoggedFixture(pg, redis, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func newLoggedFixture(pg, redis func(context.Context) error, logger *slog.Logger) fixture {
 	f := fixture{posts: new(postService), verifier: new(tokenVerifier), stop: new(stopList)}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f.handler = httpdelivery.NewHandler(authService{}, f.posts, f.verifier, f.stop, pg, redis, logger)
 	return f
 }
@@ -274,6 +283,12 @@ func TestHTTPAuthorization(t *testing.T) {
 
 func assertHTTPError(t *testing.T, w *httptest.ResponseRecorder, code int, reason string) {
 	t.Helper()
+	assertHTTPErrorResponse(t, w.Result().Header, w.Body.Bytes(), code, reason)
+}
+
+func assertHTTPErrorResponse(t *testing.T, headers http.Header, body []byte, code int, reason string) {
+	t.Helper()
+	assertHTTPErrorHeaders(t, headers)
 	var result struct {
 		Code    int
 		Message string
@@ -283,15 +298,28 @@ func assertHTTPError(t *testing.T, w *httptest.ResponseRecorder, code int, reaso
 			Reason string
 		}
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Code != code || result.Message == "" {
-		t.Fatalf("want JSON error with code %d and a message, got %s (%v)", code, w.Body.String(), err)
+	if err := json.Unmarshal(body, &result); err != nil || result.Code != code || result.Message == "" {
+		t.Fatalf("want JSON error with code %d and a message, got %s (%v)", code, body, err)
 	}
 	if reason == "" && len(result.Details) == 0 {
 		return
 	}
 	if len(result.Details) != 1 || result.Details[0].Type != "type.googleapis.com/google.rpc.ErrorInfo" ||
 		result.Details[0].Domain != "myposts" || result.Details[0].Reason != reason {
-		t.Fatalf("wrong error details: %s", w.Body.String())
+		t.Fatalf("wrong error details: %s", body)
+	}
+}
+
+func assertHTTPErrorHeaders(t *testing.T, headers http.Header) {
+	t.Helper()
+	if got := headers.Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q; want application/json", got)
+	}
+	if _, err := uuid.Parse(headers.Get("X-Request-ID")); err != nil {
+		t.Errorf("missing or invalid X-Request-ID: %v", err)
+	}
+	if got := headers.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q; want no-store", got)
 	}
 }
 
@@ -447,7 +475,9 @@ func TestHTTPBodyLimitBeforePostService(t *testing.T) {
 		t.Fatalf("CreatePost calls for in-limit requests = %d; want 2", got)
 	}
 	oversize := boundary + " "
-	expectHTTP(t, f.request(t, http.MethodPost, "/v1/posts", "valid", oversize, nil), http.StatusRequestEntityTooLarge)
+	w := f.request(t, http.MethodPost, "/v1/posts", "valid", oversize, nil)
+	expectHTTP(t, w, http.StatusRequestEntityTooLarge)
+	assertHTTPError(t, w, 8, "")
 	if got := f.posts.calls.Load(); got != 2 {
 		t.Fatalf("oversize request with Content-Length reached the service (%d total calls)", got)
 	}
@@ -466,9 +496,14 @@ func TestHTTPBodyLimitBeforePostService(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusRequestEntityTooLarge || res.Header.Get("Cache-Control") != "no-store" || f.posts.calls.Load() != 2 {
-		t.Fatalf("chunked oversize request: got HTTP %d, cache=%s, %d total CreatePost calls", res.StatusCode, res.Header.Get("Cache-Control"), f.posts.calls.Load())
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if res.StatusCode != http.StatusRequestEntityTooLarge || f.posts.calls.Load() != 2 || f.verifier.calls.Load() != 2 {
+		t.Fatalf("chunked oversize request: HTTP %d, %d total CreatePost calls, %d verifier calls", res.StatusCode, f.posts.calls.Load(), f.verifier.calls.Load())
+	}
+	assertHTTPErrorResponse(t, res.Header, body, 8, "")
 }
 
 func TestHTTPBodyReadFailureBeforeDispatch(t *testing.T) {
@@ -479,22 +514,234 @@ func TestHTTPBodyReadFailureBeforeDispatch(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := f.serve(t, req)
 	expectHTTP(t, w, http.StatusBadRequest)
-	if f.posts.calls.Load() != 0 || strings.Contains(w.Body.String(), "private read failure") {
+	assertHTTPError(t, w, codeInvalidArgument, "")
+	if f.posts.calls.Load() != 0 || f.verifier.calls.Load() != 0 || strings.Contains(w.Body.String(), "private read failure") {
 		t.Fatalf("body read failure dispatched or leaked: %s", w.Body.String())
 	}
 }
 
 func TestHTTPDoesNotRouteMethodOverridesOrPostToGetFallback(t *testing.T) {
-	f := newFixture(pingOK, pingOK)
-	headers := http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}
-	expectHTTP(t, f.request(t, http.MethodPost, postPath, "valid", "", headers), http.StatusMethodNotAllowed)
-	headers.Set("X-HTTP-Method-Override", http.MethodDelete)
-	expectHTTP(t, f.request(t, http.MethodPost, postPath, "valid", "", headers), http.StatusBadRequest)
-	expectHTTP(t, f.request(t, http.MethodHead, postPath, "valid", "", nil), http.StatusMethodNotAllowed)
-	expectHTTP(t, f.request(t, http.MethodPatch, "/v1//posts/"+postID, "valid", `{"title":"updated"}`, nil), http.StatusNotFound)
-	if f.posts.calls.Load() != 0 {
-		t.Fatal("unsupported method reached the post service")
+	for _, tc := range []struct {
+		name, method, path, allow string
+		headers                   http.Header
+		status, code              int
+	}{
+		{"POST to item", http.MethodPost, postPath, "DELETE, GET, PATCH", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, 405, 12},
+		{"override on item", http.MethodPost, postPath, "", http.Header{"X-HTTP-Method-Override": {http.MethodDelete}}, 400, 3},
+		{"override on allowed method", http.MethodPost, "/v1/posts", "", http.Header{"X-HTTP-Method-Override": {http.MethodGet}}, 400, 3},
+		{"unknown", http.MethodGet, "/v1/unknown", "", nil, 404, 5},
+		{"namespace root", http.MethodGet, "/v1", "", nil, 404, 5},
+		{"non-canonical", http.MethodPatch, "/v1//posts/" + postID, "", nil, 404, 5},
+		{"non-canonical prefix", http.MethodGet, "/./v1/posts", "", nil, 404, 5},
+		{"escaped route alias", http.MethodGet, "/v1/%70osts", "", nil, 404, 5},
+		{"escaped segment separator", http.MethodGet, "/v1/posts/a%2Fb", "", nil, 404, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(pingOK, pingOK)
+			w := f.request(t, tc.method, tc.path, "valid", "", tc.headers)
+			expectHTTP(t, w, tc.status)
+			assertHTTPError(t, w, tc.code, "")
+			if got := w.Result().Header.Get("Allow"); got != tc.allow {
+				t.Errorf("Allow = %q; want %q", got, tc.allow)
+			}
+			if f.posts.calls.Load() != 0 || f.verifier.calls.Load() != 0 {
+				t.Error("rejected request reached authentication or the post service")
+			}
+		})
 	}
+}
+
+func TestHTTPHeadHasNoResponseBodyAndOnlyAllowsSupportedMethods(t *testing.T) {
+	f := newFixture(pingOK, pingOK)
+	server := httptest.NewServer(f.handler)
+	t.Cleanup(server.Close)
+	for _, tc := range []struct{ path, allow string }{
+		{postPath, "DELETE, GET, PATCH"},
+		{"/v1/posts", "GET, POST"},
+		{"/v1/auth/logout", "POST"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			res, err := server.Client().Head(server.URL + tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusMethodNotAllowed || res.Header.Get("Allow") != tc.allow {
+				t.Errorf("HEAD: status %d, Allow %q; want 405, %q", res.StatusCode, res.Header.Get("Allow"), tc.allow)
+			}
+			assertHTTPErrorHeaders(t, res.Header)
+			if body, err := io.ReadAll(res.Body); len(body) != 0 || err != nil {
+				t.Errorf("HEAD response has a body or read error: %q, %v", body, err)
+			}
+		})
+	}
+	if f.posts.calls.Load() != 0 || f.verifier.calls.Load() != 0 {
+		t.Fatal("HEAD reached authentication or the post service")
+	}
+}
+
+func assertCompletion(t *testing.T, logs *bytes.Buffer, w *httptest.ResponseRecorder, method, route string, minDuration time.Duration, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if strings.Contains(logs.String(), secret) {
+			t.Error("log contains private input or output")
+		}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(logs.Bytes()))
+	count := 0
+	for {
+		var entry struct {
+			Msg, Method, Route string
+			RequestID          string `json:"request_id"`
+			Status             int
+			Duration           *time.Duration
+		}
+		err := decoder.Decode(&entry)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("invalid structured log: %v", err)
+		}
+		if entry.Msg != "request completed" {
+			continue
+		}
+		count++
+		if entry.Method != method || entry.Route != route || entry.Status != w.Code || entry.RequestID != w.Result().Header.Get("X-Request-ID") {
+			t.Errorf("completion method=%q route=%q status=%d id=%q; want %q, %q, %d, %q", entry.Method, entry.Route, entry.Status,
+				entry.RequestID, method, route, w.Code, w.Result().Header.Get("X-Request-ID"))
+		}
+		if entry.Duration == nil || *entry.Duration < minDuration {
+			t.Errorf("completion omitted duration or did not account for at least %v", minDuration)
+		}
+	}
+	if count != 1 {
+		t.Errorf("completion records = %d; want 1", count)
+	}
+}
+
+func TestHTTPCompletionRecordsResponseStatusWithoutSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path, bearer, body, route string
+		status                                  int
+	}{
+		{"success", "GET", "/v1/posts?debug=private-query", "valid", "", "/v1/posts", 200},
+		{"validation", "PATCH", postPath, "valid", `{"title":"private-body"`, "/v1/posts/{post_id}", 400},
+		{"authorization", "GET", "/v1/posts", "private-jwt", "", "/v1/posts", 401},
+		{"access denied", "DELETE", postPath, "valid", "", "/v1/posts/{post_id}", 403},
+		{"invalid Unicode", "PATCH", postPath, "valid", `{"title":"private-body\uD800"}`, "unmatched", 400},
+		{"invalid query", "GET", "/v1/posts?private-query=%FF", "valid", "", "unmatched", 400},
+		{"body too large", "POST", "/v1/posts", "valid", "private-body" + strings.Repeat(" ", 1<<20), "unmatched", 413},
+		{"unknown route", "GET", "/v1/private-path?private-query=1", "valid", "", "unmatched", 404},
+		{"non-canonical route", "GET", "/v1//posts/" + postID, "valid", "", "unmatched", 404},
+		{"wrong method", "POST", postPath, "valid", "", "/v1/posts/{post_id}", 405},
+		{"dependency failure", "GET", "/v1/posts", "valid", "", "/v1/posts", 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			f := newLoggedFixture(nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+			if tc.status == 503 {
+				f.stop.err = errors.New("private-dependency")
+			}
+			w := f.request(t, tc.method, tc.path, tc.bearer, tc.body, nil)
+			expectHTTP(t, w, tc.status)
+			if tc.status == 503 {
+				assertHTTPError(t, w, 14, "")
+			}
+			assertCompletion(t, &logs, w, tc.method, tc.route, 0,
+				postID, "private-body", "private-query", "private-path", "private-jwt", "Bearer valid", "private-dependency")
+			if tc.status == 200 && f.posts.listRequestID != w.Result().Header.Get("X-Request-ID") {
+				t.Error("request ID in the service context does not match the response")
+			}
+		})
+	}
+}
+
+func TestHTTPCompletionIncludesTimeReadingBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const readTime = 25 * time.Millisecond // virtual time in this test
+		var logs bytes.Buffer
+		f := newLoggedFixture(nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		go func() {
+			<-time.After(readTime)
+			_ = writer.Close()
+		}()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/posts", reader)
+		req.Header.Set("Authorization", "Bearer valid")
+		w := f.serve(t, req)
+		expectHTTP(t, w, http.StatusOK)
+		assertCompletion(t, &logs, w, http.MethodGet, "/v1/posts", readTime)
+	})
+}
+
+type delayedRegistration struct {
+	authService
+	create func(context.Context) domain.TokenPair
+}
+
+func (s delayedRegistration) CreateUser(ctx context.Context, _, _, _ string) (domain.TokenPair, error) {
+	return s.create(ctx), nil
+}
+
+func TestHTTPCompletionLogsTimeoutBeforeLateServiceSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const password = "private-registration-password"
+		const bearer = "private-registration-bearer"
+		const access, refresh = "private-late-access", "private-late-refresh"
+		canceled, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		releaseService := sync.OnceFunc(func() { close(release) })
+		defer releaseService()
+		var serviceID string
+		auth := delayedRegistration{create: func(ctx context.Context) domain.TokenPair {
+			defer close(finished)
+			serviceID = domain.RequestID(ctx)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			return domain.TokenPair{AccessToken: access, RefreshToken: refresh}
+		}}
+		var logs bytes.Buffer
+		handler := httpdelivery.NewHandler(auth, new(postService), nil, nil, nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/auth/register?private-query=1",
+			strings.NewReader(`{"login":"test_login","password":"`+password+`","user_identify_string":"`+device+`"}`))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		w := httptest.NewRecorder()
+		started := time.Now()
+		handler.ServeHTTP(w, req)
+		if got := time.Since(started); got != 5*time.Second {
+			t.Errorf("handler timeout = %v of virtual time; want 5s", got)
+		}
+		synctest.Wait()
+
+		expectHTTP(t, w, http.StatusGatewayTimeout)
+		assertHTTPError(t, w, 4, "")
+		select {
+		case <-canceled:
+			if serviceID != w.Result().Header.Get("X-Request-ID") {
+				t.Error("service context request ID does not match the timeout response")
+			}
+		default:
+			t.Fatal("service did not observe cancellation")
+		}
+		select {
+		case <-finished:
+			t.Fatal("service finished before the test released it")
+		default:
+		}
+		assertCompletion(t, &logs, w, http.MethodPost, "/v1/auth/register", 0, password, bearer, access, refresh, "private-query")
+
+		timeoutBody := w.Body.String()
+		releaseService()
+		<-finished
+		synctest.Wait() // The inner TimeoutHandler goroutine has also finished writing.
+		expectHTTP(t, w, http.StatusGatewayTimeout)
+		if w.Body.String() != timeoutBody {
+			t.Error("late service result changed the timeout response")
+		}
+		assertCompletion(t, &logs, w, http.MethodPost, "/v1/auth/register", 0, password, bearer, access, refresh, "private-query")
+	})
 }
 
 func TestHTTPHealthAndReadiness(t *testing.T) {
