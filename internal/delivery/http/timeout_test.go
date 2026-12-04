@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"myposts/internal/domain"
 )
 
 func TestDeadlineWrapperRetainsJSONOnParentCancellation(t *testing.T) {
@@ -22,11 +24,38 @@ func TestDeadlineWrapperRetainsJSONOnParentCancellation(t *testing.T) {
 		}))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/posts", nil))
-		var body errorResponse
-		if w.Code != http.StatusGatewayTimeout || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Code != 4 {
-			t.Fatalf("wanted JSON 504 from the deadline wrapper, got %d %q", w.Code, w.Body.String())
-		}
+		assertInterruption(t, w, 499, 1, "request canceled")
 	})
+}
+
+func TestDeadlineWrapperRetainsJSONWhenHandlerReturnsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := withResponseDeadline(time.Second, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			writeError(w, r.Context().Err())
+		}))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/posts", nil))
+		assertInterruption(t, w, 499, 1, "request canceled")
+	})
+}
+
+func TestCanceledEndpointDoesNotBufferDependencyFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := (&api{}).endpointHandler(false, func(*http.Request) (action, error) {
+		return func(context.Context, domain.Principal) (any, error) {
+			cancel()
+			return nil, domain.ErrUnavailable
+		}, nil
+	})
+	// Inspect what TimeoutHandler would forward if the buffered endpoint
+	// response won its select against context completion.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/auth/logout", nil))
+	assertInterruption(t, w, 499, 1, "request canceled")
 }
 
 func TestDeadlineRespondsWhileServiceUnwinds(t *testing.T) {
@@ -45,14 +74,22 @@ func TestDeadlineRespondsWhileServiceUnwinds(t *testing.T) {
 		}))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/posts", nil))
-		var body errorResponse
-		if w.Code != http.StatusGatewayTimeout || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Code != 4 {
-			t.Fatalf("wanted JSON 504 while the service was still running, got %d %s", w.Code, w.Body.String())
-		}
+		assertInterruption(t, w, http.StatusGatewayTimeout, 4, "deadline exceeded")
 		select {
 		case <-finished:
 			t.Fatal("test did not hold the service after the deadline")
 		default:
 		}
 	})
+}
+
+func assertInterruption(t *testing.T, w *httptest.ResponseRecorder, status, code int, message string) {
+	t.Helper()
+	var body errorResponse
+	if w.Code != status || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Code != code || body.Message != message {
+		t.Fatalf("want HTTP %d with JSON code %d and message %q; got %d %q", status, code, message, w.Code, w.Body.String())
+	}
+	if got := w.Result().Header.Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q; want application/json", got)
+	}
 }

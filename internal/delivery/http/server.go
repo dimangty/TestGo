@@ -194,7 +194,11 @@ type action func(context.Context, domain.Principal) (any, error)
 type endpoint func(*http.Request) (action, error)
 
 func (s *api) handle(protected bool, prepare endpoint) http.Handler {
-	return withResponseDeadline(5*time.Second, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return withResponseDeadline(5*time.Second, s.endpointHandler(protected, prepare))
+}
+
+func (s *api) endpointHandler(protected bool, prepare endpoint) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var principal domain.Principal
 		var result any
@@ -206,42 +210,56 @@ func (s *api) handle(protected bool, prepare endpoint) http.Handler {
 			result, err = call(ctx, principal)
 		}
 		if err != nil {
+			// A dependency can report an error while unwinding. If the
+			// request was interrupted, keep the buffered error consistent
+			// with the response TimeoutHandler would send on interruption.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
 			writeError(w, err)
 		} else {
 			writeJSON(w, http.StatusOK, result)
 		}
-	}))
+	}
 }
 
+const timeoutHandlerDeadlineBody = "deadline exceeded"
+
 // TimeoutHandler owns the asynchronous response buffer. Translate its bare
-// 503 (with no application Content-Type) to the public JSON 504.
+// 503 to the JSON error for the interruption it actually observed.
 func withResponseDeadline(budget time.Duration, handler http.Handler) http.Handler {
-	timed := http.TimeoutHandler(handler, budget, "deadline exceeded")
+	timed := http.TimeoutHandler(handler, budget, timeoutHandlerDeadlineBody)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dst := &deadlineWriter{ResponseWriter: w}
 		timed.ServeHTTP(dst, r)
-		if dst.timedOut {
-			writeError(w, context.DeadlineExceeded)
+		if dst.interruption != nil {
+			writeError(w, dst.interruption)
 		}
 	})
 }
 
 type deadlineWriter struct {
 	http.ResponseWriter
-	timedOut bool
+	interruption error
 }
 
 func (w *deadlineWriter) WriteHeader(status int) {
 	if status == http.StatusServiceUnavailable && w.Header().Get("Content-Type") == "" {
-		w.timedOut = true
+		// Both TimeoutHandler interruption paths write a bare 503, but only
+		// DeadlineExceeded writes the configured body. Use that signal rather
+		// than inspecting the parent, which might be canceled after a timeout.
+		w.interruption = context.Canceled
 		return
 	}
 	w.ResponseWriter.WriteHeader(status)
 }
 
 func (w *deadlineWriter) Write(p []byte) (int, error) {
-	if w.timedOut {
-		return len(p), nil // Discard TimeoutHandler's default response body.
+	if w.interruption != nil {
+		if string(p) == timeoutHandlerDeadlineBody {
+			w.interruption = context.DeadlineExceeded
+		}
+		return len(p), nil // writeError will encode the public body.
 	}
 	return w.ResponseWriter.Write(p)
 }

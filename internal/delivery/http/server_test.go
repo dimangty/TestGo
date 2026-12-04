@@ -685,63 +685,91 @@ func (s delayedRegistration) CreateUser(ctx context.Context, _, _, _ string) (do
 	return s.create(ctx), nil
 }
 
-func TestHTTPCompletionLogsTimeoutBeforeLateServiceSuccess(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const password = "private-registration-password"
-		const bearer = "private-registration-bearer"
-		const access, refresh = "private-late-access", "private-late-refresh"
-		canceled, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		releaseService := sync.OnceFunc(func() { close(release) })
-		defer releaseService()
-		var serviceID string
-		auth := delayedRegistration{create: func(ctx context.Context) domain.TokenPair {
-			defer close(finished)
-			serviceID = domain.RequestID(ctx)
-			<-ctx.Done()
-			close(canceled)
-			<-release
-			return domain.TokenPair{AccessToken: access, RefreshToken: refresh}
-		}}
-		var logs bytes.Buffer
-		handler := httpdelivery.NewHandler(auth, new(postService), nil, nil, nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/auth/register?private-query=1",
-			strings.NewReader(`{"login":"test_login","password":"`+password+`","user_identify_string":"`+device+`"}`))
-		req.Header.Set("Authorization", "Bearer "+bearer)
-		w := httptest.NewRecorder()
-		started := time.Now()
-		handler.ServeHTTP(w, req)
-		if got := time.Since(started); got != 5*time.Second {
-			t.Errorf("handler timeout = %v of virtual time; want 5s", got)
-		}
-		synctest.Wait()
+func TestHTTPCompletionLogsInterruptionBeforeLateServiceSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelParent bool
+		parentBudget time.Duration
+		elapsed      time.Duration
+		status, code int
+	}{
+		{"parent canceled", true, 0, 0, 499, 1},
+		{"handler deadline", false, 0, 5 * time.Second, 504, 4},
+		{"earlier parent deadline", false, 10 * time.Millisecond, 10 * time.Millisecond, 504, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.parentBudget > 0 {
+					ctx, stop := context.WithTimeout(parent, tc.parentBudget)
+					defer stop()
+					parent = ctx
+				}
+				const password = "private-registration-password"
+				const bearer = "private-registration-bearer"
+				const access, refresh = "private-late-access", "private-late-refresh"
+				canceled, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				releaseService := sync.OnceFunc(func() { close(release) })
+				defer releaseService()
+				var serviceID string
+				auth := delayedRegistration{create: func(ctx context.Context) domain.TokenPair {
+					defer close(finished)
+					serviceID = domain.RequestID(ctx)
+					if tc.cancelParent {
+						cancel()
+					}
+					<-ctx.Done()
+					close(canceled)
+					<-release
+					return domain.TokenPair{AccessToken: access, RefreshToken: refresh}
+				}}
+				var logs bytes.Buffer
+				handler := httpdelivery.NewHandler(auth, new(postService), nil, nil, nil, nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+				req := httptest.NewRequestWithContext(parent, http.MethodPost, "/v1/auth/register?private-query=1",
+					strings.NewReader(`{"login":"test_login","password":"`+password+`","user_identify_string":"`+device+`"}`))
+				req.Header.Set("Authorization", "Bearer "+bearer)
+				w := httptest.NewRecorder()
+				started := time.Now()
+				handler.ServeHTTP(w, req)
+				if got := time.Since(started); got != tc.elapsed {
+					t.Errorf("response after %v of virtual time; want %v", got, tc.elapsed)
+				}
+				synctest.Wait()
 
-		expectHTTP(t, w, http.StatusGatewayTimeout)
-		assertHTTPError(t, w, 4, "")
-		select {
-		case <-canceled:
-			if serviceID != w.Result().Header.Get("X-Request-ID") {
-				t.Error("service context request ID does not match the timeout response")
-			}
-		default:
-			t.Fatal("service did not observe cancellation")
-		}
-		select {
-		case <-finished:
-			t.Fatal("service finished before the test released it")
-		default:
-		}
-		assertCompletion(t, &logs, w, http.MethodPost, "/v1/auth/register", 0, password, bearer, access, refresh, "private-query")
+				expectHTTP(t, w, tc.status)
+				assertHTTPError(t, w, tc.code, "")
+				select {
+				case <-canceled:
+					if serviceID != w.Result().Header.Get("X-Request-ID") {
+						t.Error("service context request ID does not match the response")
+					}
+				default:
+					t.Fatal("service did not observe context completion")
+				}
+				select {
+				case <-finished:
+					t.Fatal("service finished before the test released it")
+				default:
+				}
+				checkLog := func() {
+					t.Helper()
+					assertCompletion(t, &logs, w, http.MethodPost, "/v1/auth/register", tc.elapsed, password, bearer, access, refresh, "private-query")
+				}
+				checkLog()
 
-		timeoutBody := w.Body.String()
-		releaseService()
-		<-finished
-		synctest.Wait() // The inner TimeoutHandler goroutine has also finished writing.
-		expectHTTP(t, w, http.StatusGatewayTimeout)
-		if w.Body.String() != timeoutBody {
-			t.Error("late service result changed the timeout response")
-		}
-		assertCompletion(t, &logs, w, http.MethodPost, "/v1/auth/register", 0, password, bearer, access, refresh, "private-query")
-	})
+				responseBody := w.Body.String()
+				releaseService()
+				<-finished
+				synctest.Wait() // The inner TimeoutHandler goroutine has also finished writing.
+				expectHTTP(t, w, tc.status)
+				if w.Body.String() != responseBody {
+					t.Error("late service result changed the response")
+				}
+				checkLog()
+			})
+		})
+	}
 }
 
 func TestHTTPHealthAndReadiness(t *testing.T) {
